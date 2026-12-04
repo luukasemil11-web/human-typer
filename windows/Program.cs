@@ -3,13 +3,15 @@
 // Paste text, press Start, click into your Google Doc during the countdown,
 // and the text gets typed with realistic rhythm, pauses and corrected typos.
 //
-// Stop with Ctrl+Shift+9, Esc, the Stop button, or by moving the mouse into
-// the top-left corner of the screen. While Ctrl/Alt/Win is held the typer
+// Pause with your chosen hotkey (Ctrl+Shift+9 by default), Esc, or by moving
+// the mouse into the top-left corner; press the hotkey again or Resume to carry
+// on from the same spot. Stop ends the run. While Ctrl/Alt/Win is held the typer
 // waits, so its letters never turn into shortcuts like Ctrl+A.
 
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -55,18 +57,24 @@ namespace HumanTyper
         const string SentenceEnd = ".!?";
         const string ClauseEnd = ",;:";
 
-        const int HotkeyStop = 1, HotkeyEsc = 2;
+        const int HotkeyPause = 1, HotkeyEsc = 2;
 
         readonly Random rng = new Random();
         readonly TextBox text;
         readonly TrackBar wpm, typos, pauses, countdown;
         readonly Button startBtn, pauseBtn, stopBtn;
         readonly ProgressBar progress;
-        readonly Label status;
+        readonly Label status, hotkeyLabel;
+        readonly Button changeBtn;
+        readonly CheckBox escBox;
 
         CancellationTokenSource cts;
-        bool paused;
+        bool paused, recording;
         string stopReason;
+        Hotkey hotkey;
+
+        string ReadyText => $"Ready. Pause anytime with {hotkey.Name}{(escBox.Checked ? " or Esc" : "")}, or mouse to the top-left corner.";
+        string TypingText => $"Typing… ({hotkey.Name} to pause, again to resume)";
 
         public MainForm()
         {
@@ -81,7 +89,7 @@ namespace HumanTyper
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            for (int i = 0; i < 4; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            for (int i = 0; i < 5; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(layout);
 
             layout.Controls.Add(new Label { Text = "Paste your text:", AutoSize = true });
@@ -102,6 +110,18 @@ namespace HumanTyper
             countdown = Slider(opts, "Countdown (s)", 2, 15, 5, v => v.ToString());
             layout.Controls.Add(opts);
 
+            hotkey = Hotkey.Load(out bool escPauses);
+            var hkRow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false };
+            hotkeyLabel = new Label { Text = hotkey.Name, AutoSize = true, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(3, 7, 3, 0) };
+            changeBtn = new Button { Text = "Change…", AutoSize = true };
+            escBox = new CheckBox { Text = "Esc also pauses", AutoSize = true, Checked = escPauses, Margin = new Padding(8, 6, 3, 0) };
+            changeBtn.Click += (s, e) => RecordHotkey();
+            escBox.CheckedChanged += (s, e) => { hotkey.Save(escBox.Checked); SetStatus(ReadyText); };
+            hkRow.Controls.AddRange(new Control[] {
+                new Label { Text = "Pause / resume hotkey:", AutoSize = true, Margin = new Padding(3, 7, 3, 0) },
+                hotkeyLabel, changeBtn, escBox });
+            layout.Controls.Add(hkRow);
+
             var btns = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = new Padding(0, 8, 0, 4) };
             startBtn = new Button { Text = "Start", AutoSize = true };
             pauseBtn = new Button { Text = "Pause", AutoSize = true, Enabled = false };
@@ -116,7 +136,7 @@ namespace HumanTyper
             layout.Controls.Add(progress);
             status = new Label { AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(0, 4, 0, 0) };
             layout.Controls.Add(status);
-            SetStatus("Ready. To stop: Ctrl+Shift+9, Esc, or mouse to the top-left corner.");
+            SetStatus(ReadyText);
         }
 
         TrackBar Slider(TableLayoutPanel parent, string label, int min, int max, int value, Func<int, string> fmt)
@@ -213,13 +233,13 @@ namespace HumanTyper
             try
             {
                 await CountdownAsync(countdown.Value, "Click into your Google Doc now! Starting in {0}…", src);
-                pauseBtn.Enabled = true;
-                SetStatus("Typing… (Ctrl+Shift+9 or Esc to stop)");
+                pauseBtn.Enabled = !paused;
+                if (!paused) SetStatus(TypingText);
 
                 for (int i = 0; i < acts.Count; i++)
                 {
+                    CheckFailsafe();
                     await WaitWhilePausedAsync(src);
-                    CheckFailsafe(src);
                     var a = acts[i];
                     double delay = 0;
                     if (a.Kind == Kind.Wait)
@@ -272,39 +292,58 @@ namespace HumanTyper
             pauseBtn.Enabled = false;
             await CountdownAsync(3, "Click back into the doc! Resuming in {0}…", src);
             pauseBtn.Enabled = true;
-            SetStatus("Typing… (Ctrl+Shift+9 or Esc to stop)");
+            SetStatus(TypingText);
         }
 
-        // Sleeps in small slices so the mouse-corner failsafe works during long pauses too.
+        // Sleeps in small slices so the failsafe and pausing work during long pauses too.
         async Task SleepAsync(double seconds, CancellationTokenSource src)
         {
             var end = DateTime.UtcNow.AddSeconds(seconds);
             while (true)
             {
-                CheckFailsafe(src);
+                CheckFailsafe();
+                if (paused)
+                {
+                    await WaitWhilePausedAsync(src);
+                    return;
+                }
                 var left = end - DateTime.UtcNow;
                 if (left <= TimeSpan.Zero) return;
                 await Task.Delay(left.TotalMilliseconds < 50 ? left : TimeSpan.FromMilliseconds(50), src.Token);
             }
         }
 
-        void CheckFailsafe(CancellationTokenSource src)
+        void CheckFailsafe()
         {
             var p = Cursor.Position;
-            if (p.X <= 3 && p.Y <= 3 && !src.IsCancellationRequested)
-            {
-                stopReason = "Stopped by failsafe (mouse in corner).";
-                src.Cancel();
-            }
-            src.Token.ThrowIfCancellationRequested();
+            if (p.X <= 3 && p.Y <= 3)
+                Pause($"Paused (mouse in corner). Press {hotkey.Name} or Resume to carry on.");
         }
 
         void TogglePause()
         {
             if (cts == null) return;
-            paused = !paused;
-            pauseBtn.Text = paused ? "Resume" : "Pause";
-            if (paused) SetStatus("Paused. Press Resume, then click back into the doc.");
+            if (paused) Resume();
+            else Pause($"Paused. Press Resume or {hotkey.Name}, then click back into the doc.");
+        }
+
+        // Pauses in place: Resume carries on from the exact same spot.
+        void Pause(string msg)
+        {
+            if (cts == null || paused) return;
+            paused = true;
+            pauseBtn.Text = "Resume";
+            pauseBtn.Enabled = true;
+            GrabEsc(false);
+            SetStatus(msg);
+        }
+
+        void Resume()
+        {
+            if (cts == null || !paused) return;
+            paused = false;
+            pauseBtn.Text = "Pause";
+            GrabEsc(true);
         }
 
         void Stop(string msg)
@@ -324,26 +363,42 @@ namespace HumanTyper
         {
             startBtn.Enabled = !running;
             stopBtn.Enabled = running;
+            changeBtn.Enabled = !running;
             pauseBtn.Enabled = false;
             pauseBtn.Text = "Pause";
             text.ReadOnly = running;
-            // The stop keys are only grabbed while typing, so Esc works normally otherwise.
+            // Keys are only grabbed while running, so they work normally in other apps otherwise.
             if (running)
             {
-                Native.RegisterHotKey(Handle, HotkeyStop, Native.MOD_CONTROL | Native.MOD_SHIFT | Native.MOD_NOREPEAT, 0x39);
-                Native.RegisterHotKey(Handle, HotkeyEsc, Native.MOD_NOREPEAT, Native.VK_ESCAPE);
+                if (!Native.RegisterHotKey(Handle, HotkeyPause, hotkey.Mods | Native.MOD_NOREPEAT, hotkey.Vk))
+                    MessageBox.Show(this, $"{hotkey.Name} is already used by another app, so it won't work. " +
+                        "Pick another hotkey with Change….", "Human Typer", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                GrabEsc(true);
             }
             else
             {
-                Native.UnregisterHotKey(Handle, HotkeyStop);
-                Native.UnregisterHotKey(Handle, HotkeyEsc);
+                Native.UnregisterHotKey(Handle, HotkeyPause);
+                GrabEsc(false);
             }
+        }
+
+        // Esc is only taken while actually typing, so it still works in the doc while paused.
+        void GrabEsc(bool on)
+        {
+            Native.UnregisterHotKey(Handle, HotkeyEsc);
+            if (on && escBox.Checked)
+                Native.RegisterHotKey(Handle, HotkeyEsc, Native.MOD_NOREPEAT, Native.VK_ESCAPE);
         }
 
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == Native.WM_HOTKEY && cts != null)
-                Stop("Stopped by hotkey.");
+            {
+                int id = m.WParam.ToInt32();
+                if (id == HotkeyPause && paused) Resume();
+                else if (id == HotkeyPause) Pause($"Paused by {hotkey.Name}. Press it again (or Resume) to carry on.");
+                else if (id == HotkeyEsc) Pause($"Paused by Esc. Press {hotkey.Name} or Resume to carry on.");
+            }
             base.WndProc(ref m);
         }
 
@@ -351,6 +406,114 @@ namespace HumanTyper
         {
             if (cts != null) Stop("Stopped.");
             base.OnFormClosing(e);
+        }
+
+        // ---------- hotkey picker ----------
+
+        void RecordHotkey()
+        {
+            recording = !recording;
+            changeBtn.Text = recording ? "Cancel" : "Change…";
+            startBtn.Enabled = !recording;
+            SetStatus(recording ? "Press the new hotkey, e.g. Ctrl+Shift+9 or F8…" : ReadyText);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (!recording) return base.ProcessCmdKey(ref msg, keyData);
+            var key = keyData & Keys.KeyCode;
+            var mods = keyData & Keys.Modifiers;
+            if (key == Keys.ShiftKey || key == Keys.ControlKey || key == Keys.Menu || key == Keys.LWin || key == Keys.RWin)
+                return true;                                  // wait for the actual key
+            if (key == Keys.Escape && mods == Keys.None)
+            {
+                RecordHotkey();                               // cancel
+                return true;
+            }
+            var hk = Hotkey.From(key, mods);
+            if (hk == null)
+            {
+                SetStatus("Add Ctrl or Alt (or use an F-key), so normal typing can't trigger it.");
+                return true;
+            }
+            hotkey = hk;
+            hotkey.Save(escBox.Checked);
+            hotkeyLabel.Text = hotkey.Name;
+            RecordHotkey();
+            SetStatus($"Hotkey set to {hotkey.Name}.");
+            return true;
+        }
+    }
+
+    // The pause/resume hotkey, saved in %AppData%\HumanTyper\settings.txt.
+    class Hotkey
+    {
+        public uint Mods, Vk;
+        public string Name;
+
+        public static readonly Hotkey Standard = new Hotkey { Mods = Native.MOD_CONTROL | Native.MOD_SHIFT, Vk = 0x39, Name = "Ctrl+Shift+9" };
+
+        static string SettingsPath => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "HumanTyper", "settings.txt");
+
+        public static Hotkey From(Keys key, Keys mods)
+        {
+            bool isF = key >= Keys.F1 && key <= Keys.F24;
+            // A plain letter would fire while you type normally, so require Ctrl/Alt (F-keys excepted).
+            if (!isF && (mods & (Keys.Control | Keys.Alt)) == 0) return null;
+            var hk = new Hotkey { Vk = (uint)key, Name = "" };
+            if ((mods & Keys.Control) != 0) { hk.Mods |= Native.MOD_CONTROL; hk.Name += "Ctrl+"; }
+            if ((mods & Keys.Alt) != 0) { hk.Mods |= Native.MOD_ALT; hk.Name += "Alt+"; }
+            if ((mods & Keys.Shift) != 0) { hk.Mods |= Native.MOD_SHIFT; hk.Name += "Shift+"; }
+            hk.Name += KeyName(key);
+            return hk;
+        }
+
+        static string KeyName(Keys k)
+        {
+            if (k >= Keys.D0 && k <= Keys.D9) return ((char)('0' + (k - Keys.D0))).ToString();
+            if (k >= Keys.NumPad0 && k <= Keys.NumPad9) return "Num " + (k - Keys.NumPad0);
+            switch (k)
+            {
+                case Keys.Space: return "Space";
+                case Keys.Return: return "Enter";
+                case Keys.Back: return "Backspace";
+                case Keys.Oemcomma: return ",";
+                case Keys.OemPeriod: return ".";
+                case Keys.OemMinus: return "-";
+                case Keys.Oemplus: return "=";
+                default: return k.ToString();
+            }
+        }
+
+        public static Hotkey Load(out bool escPauses)
+        {
+            escPauses = true;
+            try
+            {
+                var v = new Dictionary<string, string>();
+                foreach (var line in File.ReadAllLines(SettingsPath))
+                {
+                    int i = line.IndexOf('=');
+                    if (i > 0) v[line.Substring(0, i)] = line.Substring(i + 1);
+                }
+                if (v.TryGetValue("esc", out var esc)) escPauses = esc != "0";
+                return new Hotkey { Mods = uint.Parse(v["mods"]), Vk = uint.Parse(v["vk"]), Name = v["name"] };
+            }
+            catch
+            {
+                return Standard;                              // no settings yet (or unreadable)
+            }
+        }
+
+        public void Save(bool escPauses)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath));
+                File.WriteAllLines(SettingsPath, new[] { $"mods={Mods}", $"vk={Vk}", $"name={Name}", $"esc={(escPauses ? 1 : 0)}" });
+            }
+            catch { }                                         // not worth crashing over
         }
     }
 

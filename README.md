@@ -11,18 +11,30 @@ The Windows app is written in C# (source in [`windows/`](windows/)) against .NET
 
 ## Mac (no Python needed)
 
-1. Go to **Releases → Human Typer (latest build)** and download `HumanTyper-mac.zip`.
-2. Double-click the zip to unzip it, then drag **Human Typer** into your **Applications** folder.
-3. Open it. Because the app isn't signed with a paid Apple developer ID, macOS will say it can't verify the app — click **Done**, then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
-4. The first time you press **Start**, macOS asks to let Human Typer control your computer: turn it on under **Privacy & Security → Accessibility**, then press **Start** again.
+Open **Terminal**, paste this and press Return:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/luukasemil11-web/human-typer/main/install-mac.sh | bash
+```
+
+It downloads the latest Human Typer into **Applications** and opens it — no "Open Anyway" step. Run it again any time to update.
+
+The first time you press **Start**, macOS asks to let Human Typer control your computer: turn it on under **System Settings → Privacy & Security → Accessibility**, then press **Start** again.
+
+<details>
+<summary>Prefer to download the zip yourself?</summary>
+
+Download `HumanTyper-mac.zip` from **Releases → Human Typer (latest build)**, unzip it and drag **Human Typer** into **Applications**. Because the app isn't signed with a paid Apple developer ID, macOS will say it can't verify it the first time — click **Done**, then **System Settings → Privacy & Security → Open Anyway**.
+</details>
 
 The Mac app is native Swift (source in [`mac/`](mac/)), works on Apple Silicon and Intel Macs running macOS 11 or later, and is built by GitHub Actions on every push to `main`. To build it yourself: `mac/build.sh`.
 
-## Stopping it
+## Pausing, resuming and stopping
 
-- **Cmd+Shift+9** (Mac) / **Ctrl+Shift+9** (Windows), or **Esc**
-- The **Stop** button
-- Move the mouse into the **top-left corner** of the screen
+- **Your hotkey** pauses — press it again to carry on from the exact same spot. It's **Cmd+Shift+9** (Mac) / **Ctrl+Shift+9** (Windows) until you pick another with **Change…** next to it. It needs Cmd/Ctrl/Option/Alt, or can be an F-key on its own.
+- **Esc** and moving the mouse into the **top-left corner** also pause (untick *Esc also pauses* if you need Esc in your doc).
+- **Resume** resumes too, after a 3-second countdown so you can click back into the doc.
+- **Stop** ends the run completely.
 
 While you hold Cmd/Ctrl/Option/Alt the typer waits, so its letters never turn into shortcuts.
 

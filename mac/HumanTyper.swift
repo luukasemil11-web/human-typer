@@ -3,8 +3,9 @@
 // Paste text, press Start, click into your Google Doc during the countdown,
 // and the text gets typed with realistic rhythm, pauses and corrected typos.
 //
-// Stop with Cmd+Shift+9, Esc, the Stop button, or by moving the mouse into
-// the top-left corner of the screen. While Cmd/Ctrl/Option is held the typer
+// Pause with your chosen hotkey (Cmd+Shift+9 by default), Esc, or by moving the
+// mouse into the top-left corner; press the hotkey again or Resume to carry on
+// from the same spot. Stop ends the run. While Cmd/Ctrl/Option is held the typer
 // waits, so its letters never turn into shortcuts like Cmd+A.
 //
 // Everything runs on the main thread, scheduled with DispatchQueue.main.
@@ -60,13 +61,64 @@ enum Keys {
     static func down(_ key: CGKeyCode) -> Bool { CGEventSource.keyState(.hidSystemState, key: key) }
     static var flags: CGEventFlags { CGEventSource.flagsState(.hidSystemState) }
 
-    static func stopPressed() -> Bool {
-        let f = flags
-        return (f.contains(.maskCommand) && f.contains(.maskShift) && down(k9)) || down(kEscape)
-    }
-
     static func shortcutModifierHeld() -> Bool {
         !flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+    }
+}
+
+// MARK: - Pause/resume hotkey (user-chosen, saved between launches)
+
+struct Hotkey {
+    var keyCode: CGKeyCode
+    var mods: CGEventFlags
+    var name: String
+
+    static let relevant: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate]
+    static let standard = Hotkey(keyCode: Keys.k9, mods: [.maskCommand, .maskShift], name: "⌘⇧9")
+    static let functionKeys: Set<CGKeyCode> = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90]
+
+    func isDown() -> Bool {
+        Keys.flags.intersection(Hotkey.relevant) == mods && Keys.down(keyCode)
+    }
+
+    static func load() -> Hotkey {
+        let d = UserDefaults.standard
+        guard d.object(forKey: "hotkeyCode") != nil, let name = d.string(forKey: "hotkeyName") else { return standard }
+        return Hotkey(keyCode: CGKeyCode(d.integer(forKey: "hotkeyCode")),
+                      mods: CGEventFlags(rawValue: UInt64(d.integer(forKey: "hotkeyMods"))), name: name)
+    }
+
+    func save() {
+        let d = UserDefaults.standard
+        d.set(Int(keyCode), forKey: "hotkeyCode")
+        d.set(Int(mods.rawValue), forKey: "hotkeyMods")
+        d.set(name, forKey: "hotkeyName")
+    }
+
+    /// Builds a hotkey from a key press, or nil if it is not usable on its own.
+    static func from(_ e: NSEvent) -> Hotkey? {
+        let code = CGKeyCode(e.keyCode)
+        var mods: CGEventFlags = []
+        var name = ""
+        let f = e.modifierFlags
+        if f.contains(.control) { mods.insert(.maskControl); name += "⌃" }
+        if f.contains(.option) { mods.insert(.maskAlternate); name += "⌥" }
+        if f.contains(.shift) { mods.insert(.maskShift); name += "⇧" }
+        if f.contains(.command) { mods.insert(.maskCommand); name += "⌘" }
+        let isF = functionKeys.contains(code)
+        // A plain letter would fire while you type normally, so require Cmd/Ctrl/Option (F-keys excepted).
+        guard isF || !mods.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty else { return nil }
+        let special: [CGKeyCode: String] = [49: "Space", 36: "↩", 48: "⇥", 51: "⌫", 123: "←", 124: "→", 125: "↓", 126: "↑"]
+        if let s = special[code] {
+            name += s
+        } else if isF {
+            let fNumbers: [CGKeyCode: Int] = [122: 1, 120: 2, 99: 3, 118: 4, 96: 5, 97: 6, 98: 7, 100: 8, 101: 9, 109: 10,
+                                               103: 11, 111: 12, 105: 13, 107: 14, 113: 15, 106: 16, 64: 17, 79: 18, 80: 19, 90: 20]
+            name += "F\(fNumbers[code] ?? 0)"
+        } else {
+            name += (e.characters(byApplyingModifiers: []) ?? "?").uppercased()
+        }
+        return Hotkey(keyCode: code, mods: mods, name: name)
     }
 }
 
@@ -81,6 +133,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let stopBtn = NSButton(title: "Stop", target: nil, action: nil)
     let progress = NSProgressIndicator()
     let status = NSTextField(labelWithString: "")
+    let hotkeyLabel = NSTextField(labelWithString: "")
+    let changeBtn = NSButton(title: "Change…", target: nil, action: nil)
+    let escBox = NSButton(checkboxWithTitle: "Esc also pauses", target: nil, action: nil)
+
+    var hotkey = Hotkey.load()
+    var hotkeyWasDown = false
+    var recordMonitor: Any?
 
     var queue: [Act] = []
     var total = 0
@@ -158,13 +217,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopBtn.isEnabled = false
         let buttons = NSStackView(views: [startBtn, pauseBtn, stopBtn])
 
+        hotkeyLabel.font = .boldSystemFont(ofSize: 13)
+        hotkeyLabel.stringValue = hotkey.name
+        changeBtn.target = self; changeBtn.action = #selector(recordHotkey); changeBtn.bezelStyle = .rounded
+        escBox.target = self; escBox.action = #selector(escToggled)
+        escBox.state = UserDefaults.standard.object(forKey: "escPauses") as? Bool == false ? .off : .on
+        let hotkeyRow = NSStackView(views: [NSTextField(labelWithString: "Pause / resume hotkey:"), hotkeyLabel, changeBtn, escBox])
+
         progress.isIndeterminate = false
         progress.style = .bar
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
-        setStatus("Ready. To stop: Cmd+Shift+9, Esc, or mouse to the top-left corner.")
+        setStatus(readyText)
 
-        let stack = NSStackView(views: [NSTextField(labelWithString: "Paste your text:"), scroll, grid, buttons, progress, status])
+        let stack = NSStackView(views: [NSTextField(labelWithString: "Paste your text:"), scroll, grid, hotkeyRow, buttons, progress, status])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -190,6 +256,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var handlers: [SliderHandler] = []
 
     func setStatus(_ s: String) { status.stringValue = s }
+
+    var readyText: String { "Ready. Pause anytime with \(hotkey.name)\(escBox.state == .on ? " or Esc" : ""), or mouse to the top-left corner." }
+    var typingText: String { "Typing… (\(hotkey.name) to pause, again to resume)" }
+
+    // MARK: Hotkey picker
+
+    @objc func recordHotkey() {
+        if recordMonitor != nil { finishRecording(nil); return }
+        changeBtn.title = "Cancel"
+        startBtn.isEnabled = false
+        setStatus("Press the new hotkey, e.g. ⌘⇧9 or F8…")
+        recordMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            guard let self else { return e }
+            if e.keyCode == Keys.kEscape && e.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+                self.finishRecording(nil)
+            } else if let hk = Hotkey.from(e) {
+                self.finishRecording(hk)
+            } else {
+                self.setStatus("Add ⌘, ⌃ or ⌥ (or use an F-key), so normal typing can't trigger it.")
+            }
+            return nil   // swallow the key so it doesn't land in the text box
+        }
+    }
+
+    func finishRecording(_ hk: Hotkey?) {
+        if let m = recordMonitor { NSEvent.removeMonitor(m) }
+        recordMonitor = nil
+        changeBtn.title = "Change…"
+        startBtn.isEnabled = true
+        if let hk {
+            hotkey = hk
+            hk.save()
+            hotkeyLabel.stringValue = hk.name
+            setStatus("Hotkey set to \(hk.name).")
+        } else {
+            setStatus(readyText)
+        }
+    }
+
+    @objc func escToggled() {
+        UserDefaults.standard.set(escBox.state == .on, forKey: "escPauses")
+        setStatus(readyText)
+    }
 
     // MARK: Planning
 
@@ -278,10 +387,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pauseBtn.isEnabled = false
         pauseBtn.title = "Pause"
         textView.isEditable = false
+        changeBtn.isEnabled = false
+        hotkeyWasDown = hotkey.isDown()
         watchTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self] _ in
-            guard let self, self.running else { return }
-            if Keys.stopPressed() { self.stop("Stopped by hotkey.") }
-            else if self.failsafe() { self.stop("Stopped by failsafe (mouse in corner).") }
+            self?.watch()
         }
         countdownTick(Int(countdown.doubleValue.rounded()), "Click into your Google Doc now! Starting in %d…")
     }
@@ -289,7 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func countdownTick(_ n: Int, _ fmt: String) {
         if n <= 0 {
             pauseBtn.isEnabled = true
-            setStatus("Typing… (Cmd+Shift+9 or Esc to stop)")
+            setStatus(typingText)
             step()
             return
         }
@@ -332,18 +441,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         later(delay) { self.step() }
     }
 
+    /// Polls the hotkey (edge-triggered, so holding it doesn't flip-flop), Esc and the mouse corner.
+    func watch() {
+        guard running else { return }
+        let hk = hotkey.isDown()
+        defer { hotkeyWasDown = hk }
+        if hk && !hotkeyWasDown {
+            paused ? resume() : pause("Paused by \(hotkey.name). Press it again (or Resume) to carry on.")
+        } else if !paused && escBox.state == .on && Keys.down(Keys.kEscape) {
+            pause("Paused by Esc. Press \(hotkey.name) or Resume to carry on.")
+        } else if !paused && failsafe() {
+            pause("Paused (mouse in corner). Press \(hotkey.name) or Resume to carry on.")
+        }
+    }
+
     @objc func togglePause() {
         guard running else { return }
-        paused.toggle()
-        if paused {
-            generation += 1                  // cancel the pending step
-            pauseBtn.title = "Resume"
-            setStatus("Paused. Press Resume, then click back into the doc.")
-        } else {
-            pauseBtn.title = "Pause"
-            pauseBtn.isEnabled = false
-            countdownTick(3, "Click back into the doc! Resuming in %d…")
-        }
+        paused ? resume() : pause("Paused. Press Resume or \(hotkey.name), then click back into the doc.")
+    }
+
+    /// Pauses in place: Resume carries on from the exact same spot.
+    func pause(_ msg: String) {
+        guard running, !paused else { return }
+        paused = true
+        generation += 1                  // cancel the pending step or countdown
+        pauseBtn.title = "Resume"
+        pauseBtn.isEnabled = true
+        setStatus(msg)
+    }
+
+    func resume() {
+        guard running, paused else { return }
+        paused = false
+        pauseBtn.title = "Pause"
+        pauseBtn.isEnabled = false
+        countdownTick(3, "Click back into the doc! Resuming in %d…")
     }
 
     @objc func stopClicked() { stop("Stopped.") }
@@ -360,6 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pauseBtn.isEnabled = false
         pauseBtn.title = "Pause"
         textView.isEditable = true
+        changeBtn.isEnabled = true
         setStatus(msg)
     }
 }
